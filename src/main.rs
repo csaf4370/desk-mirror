@@ -153,7 +153,6 @@ fn main() -> Result<(), String> {
             let start = Instant::now();
 
             for evt in event_pump.poll_iter() {
-                println!("{:?}", evt);
                 match evt {
                     Event::Quit { .. }
                     | Event::KeyDown {
@@ -165,6 +164,7 @@ fn main() -> Result<(), String> {
                         ..
                     } => {
                         mirror = !mirror;
+                        println!("STATUS: {}", mirror);
                         if !mirror {
                             frozen = None;
                         }
