@@ -5,5 +5,6 @@ edition = "2024"
 
 [dependencies]
 sdl2 = "0.35"        # may be slightly different; cargo will pick a compatible version
-x11 = { version = "2.18.2", features = ["xlib"] }
+x11 = { version = "2.21", features = ["xlib" ] }
 image = "0.24"       # helper for saving snapshot (optional)
+libc = "0.2"

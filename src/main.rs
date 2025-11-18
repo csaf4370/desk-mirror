@@ -1,5 +1,4 @@
 use std::env;
-use std::ffi::CString;
 use std::ptr;
 use std::slice;
 use std::thread::sleep;
@@ -8,299 +7,206 @@ use std::time::{Duration, Instant};
 use sdl2::event::Event;
 use sdl2::keyboard::Keycode;
 
+use libc::{IPC_CREAT, IPC_RMID, c_void, shmat, shmctl, shmdt, shmget};
 use x11::xlib;
 
-fn get_root_image(
-    display: *mut xlib::Display,
-    root: xlib::Window,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-) -> Option<*mut xlib::XImage> {
-    unsafe {
-        // AllPlanes and ZPixmap to get raw pixel data in server format
-        let img = xlib::XGetImage(
-            display,
-            root,
-            x,
-            y,
-            w,
-            h,
-            xlib::XAllPlanes as u64,
-            xlib::ZPixmap,
-        );
-        if img.is_null() { None } else { Some(img) }
-    }
+// Link libXext for XShm symbols
+#[link(name = "Xext")]
+unsafe extern "C" {}
+
+#[repr(C)]
+#[derive(Debug)]
+struct XShmSegmentInfo {
+    shmseg: u64,
+    shmid: i32,
+    shmaddr: *mut u8,
+    readOnly: i32,
+    _pad1: [u8; 12],
 }
 
-fn destroy_image(display: *mut xlib::Display, img: *mut xlib::XImage) {
-    unsafe {
-        if !img.is_null() {
-            xlib::XDestroyImage(img);
-        }
-    }
-}
+// Manual XShm bindings
+unsafe extern "C" {
+    fn XShmCreateImage(
+        dpy: *mut xlib::Display,
+        visual: *mut xlib::Visual,
+        depth: u32,
+        format: i32,
+        data: *mut i8,
+        shminfo: *mut XShmSegmentInfo,
+        width: u32,
+        height: u32,
+    ) -> *mut xlib::XImage;
 
-fn ximage_to_rgba(_display: *mut xlib::Display, img: *mut xlib::XImage) -> Option<Vec<u8>> {
-    unsafe {
-        if img.is_null() {
-            return None;
-        }
-
-        let width = (*img).width as usize;
-        let height = (*img).height as usize;
-        let bpp = (*img).bits_per_pixel as usize;
-        let bytes_per_line = (*img).bytes_per_line as usize;
-
-        let data = (*img).data as *const u8;
-        if data.is_null() {
-            return None;
-        }
-
-        // Cast masks to u32 (X11 uses c_ulong = u64 on x86_64)
-        let red_mask = (*img).red_mask as u32;
-        let green_mask = (*img).green_mask as u32;
-        let blue_mask = (*img).blue_mask as u32;
-
-        let r_shift = red_mask.trailing_zeros();
-        let g_shift = green_mask.trailing_zeros();
-        let b_shift = blue_mask.trailing_zeros();
-
-        let mut out = vec![0u8; width * height * 4];
-
-        for y in 0..height {
-            let row = data.add(y * bytes_per_line);
-
-            for x in 0..width {
-                let pixel: u32 = match bpp {
-                    32 => *(row.add(x * 4) as *const u32),
-                    24 => {
-                        let p = row.add(x * 3);
-                        (*p as u32) | ((*p.add(1) as u32) << 8) | ((*p.add(2) as u32) << 16)
-                    }
-                    _ => return None,
-                };
-
-                let r = ((pixel & red_mask) >> r_shift) as u8;
-                let g = ((pixel & green_mask) >> g_shift) as u8;
-                let b = ((pixel & blue_mask) >> b_shift) as u8;
-
-                let idx = (y * width + x) * 4;
-                out[idx] = r;
-                out[idx + 1] = g;
-                out[idx + 2] = b;
-                out[idx + 3] = 255;
-            }
-        }
-
-        Some(out)
-    }
+    fn XShmAttach(dpy: *mut xlib::Display, shminfo: *mut XShmSegmentInfo) -> i32;
+    fn XShmDetach(dpy: *mut xlib::Display, shminfo: *mut XShmSegmentInfo) -> i32;
+    fn XShmGetImage(
+        dpy: *mut xlib::Display,
+        drawable: xlib::Drawable,
+        image: *mut xlib::XImage,
+        x: i32,
+        y: i32,
+        plane_mask: u64,
+    ) -> i32;
 }
 
 fn main() -> Result<(), String> {
-    // Simple CLI
     let args: Vec<String> = env::args().collect();
+    let monitor_index: i32 = args
+        .iter()
+        .position(|x| x == "--monitor")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let mirror_mode = !args.contains(&"--freeze".to_string());
+    let fps = args
+        .iter()
+        .position(|x| x == "--fps")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
 
-    // defaults
-    let mut monitor_index: i32 = 1; // second monitor is index 1 in SDL displays
-    let mut mirror = true;
-    let mut target_fps: u32 = 15;
-
-    // parse minimal args: --monitor N, --freeze, --fps N
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--monitor" => {
-                if i + 1 < args.len() {
-                    monitor_index = args[i + 1].parse().unwrap_or(monitor_index);
-                    i += 1;
-                }
-            }
-            "--freeze" => {
-                mirror = false;
-            }
-            "--mirror" => {
-                mirror = true;
-            }
-            "--fps" => {
-                if i + 1 < args.len() {
-                    target_fps = args[i + 1].parse().unwrap_or(target_fps);
-                    i += 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    // --- Open X Display ---
-    let display_name = ptr::null(); // use default DISPLAY env
     unsafe {
-        // XOpenDisplay expects a C string or null
-    }
-    let display = unsafe { xlib::XOpenDisplay(display_name) };
-    if display.is_null() {
-        return Err("Cannot open X display. Are you running under X11 and DISPLAY set?".into());
-    }
-
-    // root window
-    let screen_num = unsafe { xlib::XDefaultScreen(display) };
-    let root = unsafe { xlib::XRootWindow(display, screen_num) };
-
-    // Initialize SDL2
-    let sdl_ctx = sdl2::init().map_err(|e| format!("SDL init failed: {}", e))?;
-    let video = sdl_ctx
-        .video()
-        .map_err(|e| format!("SDL video init failed: {}", e))?;
-
-    let num_displays = video
-        .num_video_displays()
-        .map_err(|e| format!("SDL error enumerating displays: {}", e))?;
-    println!(
-        "SDL found {} display(s). Using monitor index {}",
-        num_displays, monitor_index
-    );
-
-    if monitor_index < 0 || (monitor_index as i32) >= num_displays {
-        eprintln!(
-            "Requested monitor index {} out of range. Falling back to display 0.",
-            monitor_index
-        );
-        monitor_index = 0;
-    }
-
-    // get the display bounds so we can create a fullscreen window at right size
-    let bounds = video
-        .display_bounds(monitor_index)
-        .map_err(|e| format!("SDL get bounds error: {}", e))?;
-    let w = bounds.width() as u32;
-    let h = bounds.height() as u32;
-    println!("Target monitor resolution: {}x{}", w, h);
-
-    // Create fullscreen borderless window on that display
-    // We request the window to be created on that display by providing the "display index" hint to SDL.
-    // Many SDL2 builds respect the environment variable SDL_VIDEO_FULLSCREEN_DISPLAY.
-    // Alternative: create a window and then set the window position to the display bounds origin.
-    let window = video
-        .window("Desk Mirror", w, h)
-        .position(bounds.x as i32, bounds.y as i32)
-        .fullscreen_desktop()
-        .borderless()
-        .build()
-        .map_err(|e| format!("Failed to create window: {}", e))?;
-
-    let mut canvas = window
-        .into_canvas()
-        .accelerated()
-        .present_vsync()
-        .build()
-        .map_err(|e| format!("Failed to create canvas: {}", e))?;
-
-    let texture_creator = canvas.texture_creator();
-    // We'll create a dynamic texture in RGBA8888 format
-    let mut texture = texture_creator
-        .create_texture_streaming(sdl2::pixels::PixelFormatEnum::RGBA32, w, h)
-        .map_err(|e| format!("Failed to create texture: {}", e))?;
-
-    let mut event_pump = sdl_ctx
-        .event_pump()
-        .map_err(|e| format!("SDL event pump failed: {}", e))?;
-
-    // initial capture (either once or start mirroring)
-    let mut frozen_pixels: Option<Vec<u8>> = None;
-    let mut running = true;
-    let mut is_mirroring = mirror;
-
-    let frame_duration = Duration::from_secs_f64(1.0 / (target_fps as f64).max(1.0));
-
-    println!("Controls: Space toggles mirror/freeze, Esc quits.");
-
-    while running {
-        let frame_start = Instant::now();
-
-        // handle events
-        for evt in event_pump.poll_iter() {
-            match evt {
-                Event::Quit { .. } => {
-                    running = false;
-                }
-                Event::KeyDown {
-                    keycode: Some(Keycode::Escape),
-                    ..
-                } => {
-                    running = false;
-                }
-                Event::KeyDown {
-                    keycode: Some(Keycode::Space),
-                    ..
-                } => {
-                    is_mirroring = !is_mirroring;
-                    if !is_mirroring {
-                        println!("Freezing frame");
-                    } else {
-                        println!("Resuming mirror");
-                        // clear frozen buffer so next loop captures again
-                        frozen_pixels = None;
-                    }
-                }
-                _ => {}
-            }
+        // X11 display
+        let display = xlib::XOpenDisplay(ptr::null());
+        if display.is_null() {
+            return Err("Cannot open X display".into());
         }
 
-        if is_mirroring {
-            // capture each frame
-            if let Some(img) = get_root_image(display, root, 0, 0, w, h) {
-                if let Some(rgba) = ximage_to_rgba(display, img) {
-                    // update texture
-                    let pitch = (w * 4) as usize;
-                    texture
-                        .update(None, &rgba, pitch)
-                        .map_err(|e| format!("Texture update error: {}", e))?;
-                } else {
-                    eprintln!("Failed to convert XImage to RGBA");
-                }
-                destroy_image(display, img);
-            } else {
-                eprintln!("Failed to capture X image");
-            }
+        let screen_num = xlib::XDefaultScreen(display);
+        let root = xlib::XRootWindow(display, screen_num);
+
+        // SDL2 initialization (single)
+        let sdl_context = sdl2::init().unwrap();
+        let video = sdl_context.video().unwrap();
+        let num_displays = video.num_video_displays().unwrap_or(1);
+        let monitor_index = if monitor_index >= num_displays {
+            0
         } else {
-            // freeze: capture once if not already captured
-            if frozen_pixels.is_none() {
-                if let Some(img) = get_root_image(display, root, 0, 0, w, h) {
-                    if let Some(rgba) = ximage_to_rgba(display, img) {
-                        frozen_pixels = Some(rgba);
-                    } else {
-                        eprintln!("Failed to convert XImage to RGBA (freeze capture)");
+            monitor_index
+        };
+        let bounds = video.display_bounds(monitor_index).unwrap();
+        let w = bounds.width() as u32;
+        let h = bounds.height() as u32;
+
+        // SDL2 window & canvas
+        let window = video
+            .window("DeskMirror", w, h)
+            .position(bounds.x() as i32, bounds.y() as i32)
+            .borderless()
+            .build()
+            .unwrap();
+
+        let mut canvas = window
+            .into_canvas()
+            .accelerated()
+            .present_vsync()
+            .build()
+            .unwrap();
+        let texture_creator = canvas.texture_creator();
+        let mut texture = texture_creator
+            .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ARGB8888, w, h)
+            .unwrap();
+
+        // SDL2 event pump
+        let mut event_pump = sdl_context.event_pump().unwrap();
+
+        // --- XShm setup ---
+        let mut shm_info: XShmSegmentInfo = std::mem::zeroed();
+        let shm_img = XShmCreateImage(
+            display,
+            xlib::XDefaultVisual(display, screen_num),
+            xlib::XDefaultDepth(display, screen_num) as u32,
+            xlib::ZPixmap,
+            ptr::null_mut(),
+            &mut shm_info,
+            w,
+            h,
+        );
+        if shm_img.is_null() {
+            return Err("Failed to create XShm image".into());
+        }
+
+        shm_info.shmid = shmget(
+            0,
+            ((*shm_img).bytes_per_line * (*shm_img).height) as usize,
+            IPC_CREAT | 0o600,
+        );
+        if shm_info.shmid < 0 {
+            return Err("Failed to allocate shared memory".into());
+        }
+
+        shm_info.shmaddr = shmat(shm_info.shmid, ptr::null(), 0) as *mut u8;
+        (*shm_img).data = shm_info.shmaddr as *mut i8;
+
+        if XShmAttach(display, &mut shm_info) == 0 {
+            return Err("XShmAttach failed".into());
+        }
+
+        let frame_duration = Duration::from_secs_f64(1.0 / fps as f64);
+        let mut running = true;
+        let mut mirror = mirror_mode;
+        let mut frozen: Option<Vec<u8>> = None;
+
+        println!("Press Space to toggle mirror/freeze, Esc to quit.");
+
+        while running {
+            let start = Instant::now();
+
+            for evt in event_pump.poll_iter() {
+                println!("{:?}", evt);
+                match evt {
+                    Event::Quit { .. }
+                    | Event::KeyDown {
+                        keycode: Some(Keycode::Escape),
+                        ..
+                    } => running = false,
+                    Event::KeyDown {
+                        keycode: Some(Keycode::Space),
+                        ..
+                    } => {
+                        mirror = !mirror;
+                        if !mirror {
+                            frozen = None;
+                        }
                     }
-                    destroy_image(display, img);
-                } else {
-                    eprintln!("Failed to capture X image (freeze capture)");
+                    _ => {}
                 }
             }
-            if let Some(ref rgba) = frozen_pixels {
-                let pitch = (w * 4) as usize;
+
+            if mirror || frozen.is_none() {
+                XShmGetImage(display, root, shm_img, 0, 0, xlib::XAllPlanes());
+                let data_slice = slice::from_raw_parts(
+                    (*shm_img).data as *const u8,
+                    ((*shm_img).bytes_per_line * (*shm_img).height) as usize,
+                );
+                let buf = data_slice.to_vec();
+                if !mirror {
+                    frozen = Some(buf.clone());
+                }
                 texture
-                    .update(None, rgba, pitch)
-                    .map_err(|e| format!("Texture update error: {}", e))?;
+                    .update(None, &buf, (*shm_img).bytes_per_line as usize)
+                    .unwrap();
+            } else if let Some(ref frozen_buf) = frozen {
+                texture
+                    .update(None, frozen_buf, (*shm_img).bytes_per_line as usize)
+                    .unwrap();
+            }
+
+            canvas.clear();
+            canvas.copy(&texture, None, None).unwrap();
+            canvas.present();
+
+            let elapsed = start.elapsed();
+            if elapsed < frame_duration {
+                sleep(frame_duration - elapsed);
             }
         }
 
-        // render
-        canvas.clear();
-        canvas
-            .copy(&texture, None, None)
-            .map_err(|e| format!("Canvas copy failed: {}", e))?;
-        canvas.present();
-
-        // frame limiting
-        let elapsed = frame_start.elapsed();
-        if elapsed < frame_duration {
-            sleep(frame_duration - elapsed);
-        }
-    }
-
-    unsafe {
+        // cleanup
+        XShmDetach(display, &mut shm_info);
+        shmdt(shm_info.shmaddr as *mut c_void);
+        shmctl(shm_info.shmid, IPC_RMID, ptr::null_mut());
+        xlib::XDestroyImage(shm_img);
         xlib::XCloseDisplay(display);
     }
 

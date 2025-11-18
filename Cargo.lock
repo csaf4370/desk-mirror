@@ -95,6 +95,7 @@ name = "desk-mirror"
 version = "0.1.0"
 dependencies = [
  "image",
+ "libc",
  "sdl2",
  "x11",
 ]
