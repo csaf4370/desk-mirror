@@ -1,3 +1,4 @@
+// src/main.rs
 use std::env;
 use std::ptr;
 use std::slice;
@@ -24,7 +25,7 @@ struct XShmSegmentInfo {
     _pad1: [u8; 12],
 }
 
-// Manual XShm bindings
+// Manual XShm bindings (unsafe extern)
 unsafe extern "C" {
     fn XShmCreateImage(
         dpy: *mut xlib::Display,
@@ -49,16 +50,28 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+fn update_indicator(canvas: &mut sdl2::render::Canvas<sdl2::video::Window>, is_mirroring: bool) {
+    use sdl2::pixels::Color;
+    if is_mirroring {
+        canvas.set_draw_color(Color::RGB(200, 0, 0)); // red
+    } else {
+        canvas.set_draw_color(Color::RGB(180, 180, 180)); // grey
+    }
+    let _ = canvas.clear();
+    let _ = canvas.present();
+}
+
 fn main() -> Result<(), String> {
+    // CLI args: --monitor N (target monitor for mirror), --fps N, --freeze (start frozen)
     let args: Vec<String> = env::args().collect();
-    let monitor_index: i32 = args
+    let monitor_index_arg: i32 = args
         .iter()
         .position(|x| x == "--monitor")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let mirror_mode = !args.contains(&"--freeze".to_string());
-    let fps = args
+    let start_mirror = !args.contains(&"--freeze".to_string());
+    let fps: u32 = args
         .iter()
         .position(|x| x == "--fps")
         .and_then(|i| args.get(i + 1))
@@ -66,49 +79,81 @@ fn main() -> Result<(), String> {
         .unwrap_or(30);
 
     unsafe {
-        // X11 display
+        // Open X display
         let display = xlib::XOpenDisplay(ptr::null());
         if display.is_null() {
-            return Err("Cannot open X display".into());
+            return Err("Cannot open X display. Are you running under X11?".into());
         }
-
         let screen_num = xlib::XDefaultScreen(display);
         let root = xlib::XRootWindow(display, screen_num);
 
-        // SDL2 initialization (single)
-        let sdl_context = sdl2::init().unwrap();
-        let video = sdl_context.video().unwrap();
+        // SDL2 init (single context)
+        let sdl_context = sdl2::init().map_err(|e| format!("SDL init failed: {}", e))?;
+        let video = sdl_context
+            .video()
+            .map_err(|e| format!("SDL video failed: {}", e))?;
+
+        // Target monitor for mirror window (defaults to 1)
         let num_displays = video.num_video_displays().unwrap_or(1);
-        let monitor_index = if monitor_index >= num_displays {
+        let target_monitor = if monitor_index_arg >= num_displays {
             0
         } else {
-            monitor_index
+            monitor_index_arg
         };
-        let bounds = video.display_bounds(monitor_index).unwrap();
-        let w = bounds.width() as u32;
-        let h = bounds.height() as u32;
+        let target_bounds = video
+            .display_bounds(target_monitor)
+            .map_err(|e| format!("SDL display_bounds: {}", e))?;
+        let target_w = target_bounds.width() as u32;
+        let target_h = target_bounds.height() as u32;
 
-        // SDL2 window & canvas
-        let window = video
-            .window("DeskMirror", w, h)
-            .position(bounds.x() as i32, bounds.y() as i32)
+        // Primary monitor (for indicator) - use display 0
+        let primary_bounds = video
+            .display_bounds(0)
+            .map_err(|e| format!("SDL display_bounds primary: {}", e))?;
+        let indicator_w = 120u32;
+        let indicator_h = 36u32;
+        let indicator_x = primary_bounds.x() + 20;
+        let indicator_y = primary_bounds.y() + 20;
+
+        // Create mirror window on target monitor
+        let mirror_window = video
+            .window("DeskMirror - Mirror", target_w, target_h)
+            .position(target_bounds.x() as i32, target_bounds.y() as i32)
             .borderless()
             .build()
-            .unwrap();
+            .map_err(|e| format!("Failed to create mirror window: {}", e))?;
 
-        let mut canvas = window
+        let mut mirror_canvas = mirror_window
             .into_canvas()
             .accelerated()
             .present_vsync()
             .build()
-            .unwrap();
-        let texture_creator = canvas.texture_creator();
-        let mut texture = texture_creator
-            .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ARGB8888, w, h)
-            .unwrap();
+            .map_err(|e| format!("Failed to create mirror canvas: {}", e))?;
+        let texture_creator = mirror_canvas.texture_creator();
+        let mut mirror_texture = texture_creator
+            .create_texture_streaming(sdl2::pixels::PixelFormatEnum::ARGB8888, target_w, target_h)
+            .map_err(|e| format!("Failed to create texture: {}", e))?;
+
+        // Create small indicator window on primary monitor (always on top, borderless)
+        let indicator_window = video
+            .window("DeskMirror - Status", indicator_w, indicator_h)
+            .position(indicator_x as i32, indicator_y as i32)
+            .borderless()
+            .build()
+            .map_err(|e| format!("Failed to create indicator window: {}", e))?;
+
+        let mut indicator_canvas = indicator_window
+            .into_canvas()
+            .present_vsync()
+            .build()
+            .map_err(|e| format!("Failed to create indicator canvas: {}", e))?;
+        // optional: slightly transparent (may fail on some WMs)
+        let _ = indicator_canvas.window_mut().set_opacity(0.85);
 
         // SDL2 event pump
-        let mut event_pump = sdl_context.event_pump().unwrap();
+        let mut event_pump = sdl_context
+            .event_pump()
+            .map_err(|e| format!("Failed to get event pump: {}", e))?;
 
         // --- XShm setup ---
         let mut shm_info: XShmSegmentInfo = std::mem::zeroed();
@@ -119,43 +164,54 @@ fn main() -> Result<(), String> {
             xlib::ZPixmap,
             ptr::null_mut(),
             &mut shm_info,
-            w,
-            h,
+            target_w,
+            target_h,
         );
         if shm_img.is_null() {
-            return Err("Failed to create XShm image".into());
+            return Err("XShmCreateImage failed".into());
         }
 
-        shm_info.shmid = shmget(
-            0,
-            ((*shm_img).bytes_per_line * (*shm_img).height) as usize,
-            IPC_CREAT | 0o600,
-        );
+        // allocate shared memory
+        let size = ((*shm_img).bytes_per_line as usize).saturating_mul((*shm_img).height as usize);
+        shm_info.shmid = shmget(0, size, IPC_CREAT | 0o600);
         if shm_info.shmid < 0 {
-            return Err("Failed to allocate shared memory".into());
+            return Err("shmget failed".into());
         }
 
         shm_info.shmaddr = shmat(shm_info.shmid, ptr::null(), 0) as *mut u8;
+        if shm_info.shmaddr.is_null() {
+            // cleanup
+            shmctl(shm_info.shmid, IPC_RMID, ptr::null_mut());
+            return Err("shmat failed".into());
+        }
         (*shm_img).data = shm_info.shmaddr as *mut i8;
 
         if XShmAttach(display, &mut shm_info) == 0 {
+            // cleanup
+            shmdt(shm_info.shmaddr as *mut c_void);
+            shmctl(shm_info.shmid, IPC_RMID, ptr::null_mut());
             return Err("XShmAttach failed".into());
         }
 
-        let frame_duration = Duration::from_secs_f64(1.0 / fps as f64);
+        // timing and mode state
+        let frame_duration = Duration::from_secs_f64(1.0 / (fps.max(1) as f64));
         let mut running = true;
-        let mut mirror = mirror_mode;
-        let mut frozen: Option<Vec<u8>> = None;
+        let mut mirroring = start_mirror;
+        let mut frozen_buf: Option<Vec<u8>> = None;
 
-        println!("Press Space to toggle mirror/freeze, Esc to quit.");
+        // initial indicator draw
+        update_indicator(&mut indicator_canvas, mirroring);
+
+        println!("DeskMirror running — Space toggles mirror/freeze, Esc quits.");
 
         while running {
-            let start = Instant::now();
+            let frame_start = Instant::now();
 
-            for evt in event_pump.poll_iter() {
-                match evt {
-                    Event::Quit { .. }
-                    | Event::KeyDown {
+            // events
+            for ev in event_pump.poll_iter() {
+                match ev {
+                    Event::Quit { .. } => running = false,
+                    Event::KeyDown {
                         keycode: Some(Keycode::Escape),
                         ..
                     } => running = false,
@@ -163,49 +219,54 @@ fn main() -> Result<(), String> {
                         keycode: Some(Keycode::Space),
                         ..
                     } => {
-                        mirror = !mirror;
-                        println!("STATUS: {}", mirror);
-                        if !mirror {
-                            frozen = None;
+                        mirroring = !mirroring;
+                        if !mirroring {
+                            frozen_buf = None; // capture fresh frame when entering freeze mode
                         }
+                        update_indicator(&mut indicator_canvas, mirroring);
                     }
                     _ => {}
                 }
             }
 
-            if mirror || frozen.is_none() {
-                XShmGetImage(display, root, shm_img, 0, 0, xlib::XAllPlanes());
-                let data_slice = slice::from_raw_parts(
-                    (*shm_img).data as *const u8,
-                    ((*shm_img).bytes_per_line * (*shm_img).height) as usize,
-                );
+            // capture/update
+            if mirroring || frozen_buf.is_none() {
+                // get image into shared memory (fast)
+                let _r = XShmGetImage(display, root, shm_img, 0, 0, xlib::XAllPlanes());
+                let bytes = ((*shm_img).bytes_per_line as usize) * ((*shm_img).height as usize);
+                let data_slice = slice::from_raw_parts((*shm_img).data as *const u8, bytes);
+                // copy into Rust Vec (SDL needs a contiguous buffer we own)
                 let buf = data_slice.to_vec();
-                if !mirror {
-                    frozen = Some(buf.clone());
+                if !mirroring {
+                    frozen_buf = Some(buf.clone());
                 }
-                texture
+                mirror_texture
                     .update(None, &buf, (*shm_img).bytes_per_line as usize)
-                    .unwrap();
-            } else if let Some(ref frozen_buf) = frozen {
-                texture
-                    .update(None, frozen_buf, (*shm_img).bytes_per_line as usize)
-                    .unwrap();
+                    .map_err(|e| format!("Texture update failed: {}", e))?;
+            } else if let Some(ref buf) = frozen_buf {
+                mirror_texture
+                    .update(None, buf, (*shm_img).bytes_per_line as usize)
+                    .map_err(|e| format!("Texture update failed: {}", e))?;
             }
 
-            canvas.clear();
-            canvas.copy(&texture, None, None).unwrap();
-            canvas.present();
+            // render mirror
+            mirror_canvas.clear();
+            mirror_canvas
+                .copy(&mirror_texture, None, None)
+                .map_err(|e| format!("Canvas copy failed: {}", e))?;
+            mirror_canvas.present();
 
-            let elapsed = start.elapsed();
+            // sleep to cap FPS
+            let elapsed = frame_start.elapsed();
             if elapsed < frame_duration {
                 sleep(frame_duration - elapsed);
             }
         }
 
-        // cleanup
-        XShmDetach(display, &mut shm_info);
-        shmdt(shm_info.shmaddr as *mut c_void);
-        shmctl(shm_info.shmid, IPC_RMID, ptr::null_mut());
+        // cleanup XShm and shared memory
+        let _ = XShmDetach(display, &mut shm_info);
+        let _ = shmdt(shm_info.shmaddr as *mut c_void);
+        let _ = shmctl(shm_info.shmid, IPC_RMID, ptr::null_mut());
         xlib::XDestroyImage(shm_img);
         xlib::XCloseDisplay(display);
     }
