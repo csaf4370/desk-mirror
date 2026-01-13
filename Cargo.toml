@@ -2,9 +2,20 @@
 name = "desk-mirror"
 version = "0.1.0"
 edition = "2024"
+author = "Martin Schoepf"
 
 [dependencies]
 sdl2 = "0.35"        # may be slightly different; cargo will pick a compatible version
 x11 = { version = "2.21", features = ["xlib" ] }
 image = "0.24"       # helper for saving snapshot (optional)
 libc = "0.2"
+
+[package.metadata.deb]
+maintainer = "Martin Schoepf <martin.schoepf@htlinn.ac.at>"
+copyright = "2025, Martin Schoepf <martin.schoepf@htlinn.ac.at>"
+extended-description = """\
+Simple Desktop Mirror for X! Wayland ist no supported"""
+depends = "build-essential,pkg-config,libx11-dev,libsdl2-dev"
+section = "utility"
+priority = "optional"
+

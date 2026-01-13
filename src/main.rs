@@ -5,6 +5,7 @@ use std::slice;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use image::Frames;
 use sdl2::event::Event;
 use sdl2::keyboard::Keycode;
 
@@ -64,6 +65,12 @@ fn update_indicator(canvas: &mut sdl2::render::Canvas<sdl2::video::Window>, is_m
 fn main() -> Result<(), String> {
     // CLI args: --monitor N (target monitor for mirror), --fps N, --freeze (start frozen)
     let args: Vec<String> = env::args().collect();
+    if args.iter().position(|x| x == "--help").is_some() {
+        println!(
+            "Usage: --monitor N (target monitor for mirror), --fps N, --freeze (start frozen)"
+        );
+        return Ok(());
+    }
     let monitor_index_arg: i32 = args
         .iter()
         .position(|x| x == "--monitor")
@@ -195,6 +202,7 @@ fn main() -> Result<(), String> {
 
         // timing and mode state
         let frame_duration = Duration::from_secs_f64(1.0 / (fps.max(1) as f64));
+        let frame_duration_sleep = Duration::from_secs_f64(1.0);
         let mut running = true;
         let mut mirroring = start_mirror;
         let mut frozen_buf: Option<Vec<u8>> = None;
@@ -258,8 +266,14 @@ fn main() -> Result<(), String> {
 
             // sleep to cap FPS
             let elapsed = frame_start.elapsed();
-            if elapsed < frame_duration {
-                sleep(frame_duration - elapsed);
+            if mirroring {
+                if elapsed < frame_duration {
+                    sleep(frame_duration - elapsed);
+                }
+            } else {
+                if elapsed < frame_duration_sleep {
+                    sleep(frame_duration_sleep - elapsed);
+                }
             }
         }
 
