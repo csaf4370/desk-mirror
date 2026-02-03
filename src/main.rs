@@ -5,7 +5,6 @@ use std::slice;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use image::Frames;
 use sdl2::event::Event;
 use sdl2::keyboard::Keycode;
 
@@ -16,13 +15,67 @@ use x11::xlib;
 #[link(name = "Xext")]
 unsafe extern "C" {}
 
+#[link(name = "Xfixes")]
+unsafe extern "C" {}
+
+unsafe fn draw_standard_cursor(
+    frame: &mut [u8],
+    frame_w: u32,
+    frame_h: u32,
+    display: *mut xlib::Display,
+    root: xlib::Window,
+    scale: u32,
+) {
+    let mut root_return = 0;
+    let mut child_return = 0;
+    let mut root_x = 0;
+    let mut root_y = 0;
+    let mut win_x = 0;
+    let mut win_y = 0;
+    let mut mask = 0;
+
+    unsafe {
+        xlib::XQueryPointer(
+            display,
+            root,
+            &mut root_return,
+            &mut child_return,
+            &mut root_x,
+            &mut root_y,
+            &mut win_x,
+            &mut win_y,
+            &mut mask,
+        )
+    };
+
+    let x = root_x as i32;
+    let y = root_y as i32;
+
+    // Simple red arrow: 20x20 triangle
+    let size = 20 * scale as i32;
+
+    for dy in 0..size {
+        for dx in 0..=dy {
+            let fx = x + dx;
+            let fy = y + dy;
+            if fx < 0 || fy < 0 || fx >= frame_w as i32 || fy >= frame_h as i32 {
+                continue;
+            }
+            let idx = (fy as usize * frame_w as usize + fx as usize) * 4;
+            frame[idx + 1] = 0; // R
+            frame[idx + 2] = 255; // G
+            frame[idx + 3] = 0; // B
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug)]
 struct XShmSegmentInfo {
     shmseg: u64,
     shmid: i32,
     shmaddr: *mut u8,
-    readOnly: i32,
+    read_only: i32,
     _pad1: [u8; 12],
 }
 
@@ -244,7 +297,15 @@ fn main() -> Result<(), String> {
                 let bytes = ((*shm_img).bytes_per_line as usize) * ((*shm_img).height as usize);
                 let data_slice = slice::from_raw_parts((*shm_img).data as *const u8, bytes);
                 // copy into Rust Vec (SDL needs a contiguous buffer we own)
-                let buf = data_slice.to_vec();
+                let mut buf = data_slice.to_vec();
+
+                // --- cursor overlay ---
+                // Instead of blend_cursor_scaled_red:
+                draw_standard_cursor(&mut buf, target_w, target_h, display, root, 2);
+
+                mirror_texture
+                    .update(None, &buf, (*shm_img).bytes_per_line as usize)
+                    .unwrap();
                 if !mirroring {
                     frozen_buf = Some(buf.clone());
                 }
