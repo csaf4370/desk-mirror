@@ -1,4 +1,4 @@
-// src/main.rs
+mod freeze_lock;
 use std::env;
 use std::ptr;
 use std::slice;
@@ -316,6 +316,7 @@ fn main() -> Result<(), String> {
                 mirror_texture
                     .update(None, buf, (*shm_img).bytes_per_line as usize)
                     .map_err(|e| format!("Texture update failed: {}", e))?;
+                freeze_lock::lock_with_frozen_frame(Surface::from_data(frozen_buf ));
             }
 
             // render mirror

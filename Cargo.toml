@@ -9,6 +9,8 @@ sdl2 = "0.35"        # may be slightly different; cargo will pick a compatible v
 x11 = { version = "2.21", features = ["xlib" ] }
 image = "0.24"       # helper for saving snapshot (optional)
 libc = "0.2"
+serde_json = "*"
+dbus = "0.9.10"
 
 [package.metadata.deb]
 maintainer = "Martin Schoepf <martin.schoepf@htlinn.ac.at>"
