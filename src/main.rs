@@ -9,6 +9,7 @@ use sdl2::event::Event;
 use sdl2::keyboard::Keycode;
 
 use libc::{IPC_CREAT, IPC_RMID, c_void, shmat, shmctl, shmdt, shmget};
+use sdl2::surface::Surface;
 use x11::xlib;
 
 // Link libXext for XShm symbols
@@ -174,7 +175,7 @@ fn main() -> Result<(), String> {
         let indicator_h = 36u32;
         let indicator_x = primary_bounds.x() + 20;
         let indicator_y = primary_bounds.y() + 20;
-
+        let mut buf_tmp: Vec<u8>;
         // Create mirror window on target monitor
         let mirror_window = video
             .window("DeskMirror - Mirror", target_w, target_h)
@@ -316,7 +317,23 @@ fn main() -> Result<(), String> {
                 mirror_texture
                     .update(None, buf, (*shm_img).bytes_per_line as usize)
                     .map_err(|e| format!("Texture update failed: {}", e))?;
-                freeze_lock::lock_with_frozen_frame(Surface::from_data(frozen_buf ));
+
+                // saving works, screensave setting not yet
+                if false {
+                    // Create SDL surface from existing frozen buffer
+                    let pitch = (*shm_img).bytes_per_line as u32;
+                    buf_tmp = buf.clone();
+
+                    let surface = Surface::from_data(
+                        buf_tmp.as_mut_slice(),
+                        target_w,
+                        target_h,
+                        pitch,
+                        sdl2::pixels::PixelFormatEnum::RGB888,
+                    )?;
+
+                    freeze_lock::lock_with_frozen_frame(&surface);
+                }
             }
 
             // render mirror

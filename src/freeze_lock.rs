@@ -58,13 +58,13 @@ fn inner_lock(frozen_surface: &Surface) -> Result<(), String> {
 
     save_state(&xrandr_state, &screensaver_bg)?;
 
-    apply_frozen_background()?;
-    enable_target_only(TARGET_OUTPUT)?;
+    // apply_frozen_background()?;
+    // enable_target_only(TARGET_OUTPUT)?;
 
-    lock_screen()?;
-    wait_for_unlock()?;
+    // lock_screen()?;
+    // wait_for_unlock()?;
 
-    restore_state()?;
+    // restore_state()?;
     Ok(())
 }
 
@@ -205,16 +205,6 @@ fn wait_for_unlock() -> Result<(), String> {
     rule.msg_type = Some(MessageType::Signal);
     rule.interface = Some("org.cinnamon.ScreenSaver".into());
 
-    // conn.add_match(rule, move |msg: dbus::message::Message, _conn, _| {
-    //     if let Ok(state) = msg.read1::<bool>() {
-    //         // Cinnamon emits false when unlocked
-    //         if !state {
-    //             unlocked_clone.store(true, Ordering::SeqCst);
-    //         }
-    //     }
-    //     true
-    // })
-    // .map_err(|e| e.to_string())?;
     conn.add_match(rule, move |(active,): (bool,), _conn, _msg| {
         if !active {
             unlocked_clone.store(true, Ordering::SeqCst);
