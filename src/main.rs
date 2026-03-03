@@ -260,6 +260,7 @@ fn main() -> Result<(), String> {
         let mut running = true;
         let mut mirroring = start_mirror;
         let mut frozen_buf: Option<Vec<u8>> = None;
+        let mut background_saved = false;
 
         // initial indicator draw
         update_indicator(&mut indicator_canvas, mirroring);
@@ -313,27 +314,31 @@ fn main() -> Result<(), String> {
                 mirror_texture
                     .update(None, &buf, (*shm_img).bytes_per_line as usize)
                     .map_err(|e| format!("Texture update failed: {}", e))?;
+                background_saved = false;
             } else if let Some(ref buf) = frozen_buf {
                 mirror_texture
                     .update(None, buf, (*shm_img).bytes_per_line as usize)
                     .map_err(|e| format!("Texture update failed: {}", e))?;
 
                 // saving works, screensave setting not yet
-                if false {
-                    // Create SDL surface from existing frozen buffer
-                    let pitch = (*shm_img).bytes_per_line as u32;
-                    buf_tmp = buf.clone();
+                // if false {
+                // Create SDL surface from existing frozen buffer
+                let pitch = (*shm_img).bytes_per_line as u32;
+                buf_tmp = buf.clone();
 
-                    let surface = Surface::from_data(
-                        buf_tmp.as_mut_slice(),
-                        target_w,
-                        target_h,
-                        pitch,
-                        sdl2::pixels::PixelFormatEnum::RGB888,
-                    )?;
+                let surface = Surface::from_data(
+                    buf_tmp.as_mut_slice(),
+                    target_w,
+                    target_h,
+                    pitch,
+                    sdl2::pixels::PixelFormatEnum::RGB888,
+                )?;
 
-                    freeze_lock::lock_with_frozen_frame(&surface);
+                if !background_saved {
+                    freeze_lock::save_current_background_to_frozen_frame(&surface);
+                    background_saved = true;
                 }
+                // }
             }
 
             // render mirror

@@ -34,7 +34,7 @@ pub fn is_supported() -> bool {
 ///
 /// Safe to call even if Cinnamon is not installed.
 /// If unsupported, this function is a no-op.
-pub fn lock_with_frozen_frame(frozen_surface: &Surface) {
+pub fn save_current_background_to_frozen_frame(frozen_surface: &Surface) {
     if !is_supported() {
         eprintln!("[freeze_lock] Cinnamon screensaver not detected — skipping freeze lock");
         return;
@@ -58,7 +58,7 @@ fn inner_lock(frozen_surface: &Surface) -> Result<(), String> {
 
     save_state(&xrandr_state, &screensaver_bg)?;
 
-    // apply_frozen_background()?;
+    apply_frozen_background()?;
     // enable_target_only(TARGET_OUTPUT)?;
 
     // lock_screen()?;
@@ -126,7 +126,7 @@ fn apply_frozen_background() -> Result<(), String> {
     Command::new("gsettings")
         .args([
             "set",
-            "org.cinnamon.desktop.screensaver",
+            "org.cinnamon.desktop.background",
             "picture-uri",
             &format!("file://{}", FROZEN_IMG),
         ])
@@ -138,7 +138,7 @@ fn apply_frozen_background() -> Result<(), String> {
 
 fn restore_screensaver_bg(bg: &str) -> Result<(), String> {
     Command::new("gsettings")
-        .args(["set", "org.cinnamon.desktop.screensaver", "picture-uri", bg])
+        .args(["set", "org.cinnamon.desktop.background", "picture-uri", bg])
         .status()
         .map_err(|e| e.to_string())?;
 
