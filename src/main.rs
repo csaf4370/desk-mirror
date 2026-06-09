@@ -320,8 +320,6 @@ fn main() -> Result<(), String> {
                     .update(None, buf, (*shm_img).bytes_per_line as usize)
                     .map_err(|e| format!("Texture update failed: {}", e))?;
 
-                // saving works, screensave setting not yet
-                // if false {
                 // Create SDL surface from existing frozen buffer
                 let pitch = (*shm_img).bytes_per_line as u32;
                 buf_tmp = buf.clone();
@@ -338,7 +336,6 @@ fn main() -> Result<(), String> {
                     freeze_lock::save_current_background_to_frozen_frame(&surface);
                     background_saved = true;
                 }
-                // }
             }
 
             // render mirror
